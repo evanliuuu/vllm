@@ -276,14 +276,19 @@ This endpoint is **only available when the `--enable-tokenizer-info-endpoint` fl
 
 - `/tokenizer_info` - Get comprehensive tokenizer information including chat templates and configuration
 
+**Cache reset endpoints (`--enable-cache-reset` or `VLLM_SERVER_DEV_MODE=1`):**
+
+`--enable-cache-reset` registers only these three routes. It is off by default. `VLLM_SERVER_DEV_MODE=1` also registers them, along with the development endpoints below.
+
+- `/reset_prefix_cache` - Reset prefix cache (can disrupt service)
+- `/reset_mm_cache` - Reset multimodal cache (can disrupt service)
+- `/reset_encoder_cache` - Reset encoder cache (can disrupt service)
+
 **Development endpoints (only when `VLLM_SERVER_DEV_MODE=1`):**
 
 These endpoints are **only available when the environment variable `VLLM_SERVER_DEV_MODE` is set to `1`**. They are intended for development and debugging purposes and should never be enabled in production:
 
 - `/server_info` - Get detailed server configuration
-- `/reset_prefix_cache` - Reset prefix cache (can disrupt service)
-- `/reset_mm_cache` - Reset multimodal cache (can disrupt service)
-- `/reset_encoder_cache` - Reset encoder cache (can disrupt service)
 - `/sleep` - Put engine to sleep (causes denial of service)
 - `/wake_up` - Wake engine from sleep
 - `/is_sleeping` - Check if engine is sleeping
@@ -307,6 +312,7 @@ An attacker who can reach the vLLM HTTP server can:
 3. **Access operational controls** to manipulate server state (e.g., pausing generation, updating model weights via `/update_weights`)
 4. **If `--enable-tokenizer-info-endpoint` is set:** Access sensitive tokenizer configuration including chat templates, which may reveal prompt engineering strategies or other implementation details
 5. **If `VLLM_SERVER_DEV_MODE=1` is set:** Execute arbitrary RPC commands via `/collective_rpc`, reset caches, put the engine to sleep, and access detailed server configuration
+6. **If `--enable-cache-reset` is set:** Reset the prefix, multimodal, and encoder caches. This does not enable `/collective_rpc`, sleep, or `/server_info`
 
 ### Recommended Security Practices
 
@@ -317,6 +323,8 @@ An attacker who can reach the vLLM HTTP server can:
 - Arbitrary RPC execution via `/collective_rpc`
 - Cache manipulation that can disrupt service
 - Detailed server configuration disclosure
+
+`--enable-cache-reset` registers only `/reset_prefix_cache`, `/reset_mm_cache`, and `/reset_encoder_cache`. Those routes can still disrupt running requests.
 
 Similarly, never enable profiler endpoints in production.
 

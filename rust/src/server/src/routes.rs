@@ -98,6 +98,8 @@ struct RouteGates {
     runtime_lora_updating: bool,
     /// `--enable-scale-out`: scale-out routes, which answer 403 when disabled.
     scale_out: bool,
+    /// `--enable-cache-reset`: cache reset routes, also registered in dev mode.
+    cache_reset: bool,
 }
 
 impl RouteGates {
@@ -106,6 +108,7 @@ impl RouteGates {
             dev_mode: state.api_server_options.server_dev_mode,
             runtime_lora_updating: state.api_server_options.allow_runtime_lora_updating,
             scale_out: state.api_server_options.enable_scale_out,
+            cache_reset: state.api_server_options.enable_cache_reset,
         }
     }
 }
@@ -121,6 +124,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     // engine-core client directly, so they are only served over an
     // `EngineCoreLlm`.
     let has_engine_core = state.has_engine_core_client();
+    gates.cache_reset = (gates.dev_mode || gates.cache_reset) && has_engine_core;
     gates.dev_mode &= has_engine_core;
     gates.runtime_lora_updating &= has_engine_core;
 
@@ -220,12 +224,16 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
             .route("/v1/unload_lora_adapter", post(lora::unload_lora_adapter));
     }
 
-    if gates.dev_mode {
-        // Development-only
+    if gates.cache_reset {
         router = router
             .route("/reset_prefix_cache", post(cache::reset_prefix_cache))
             .route("/reset_mm_cache", post(cache::reset_mm_cache))
-            .route("/reset_encoder_cache", post(cache::reset_encoder_cache))
+            .route("/reset_encoder_cache", post(cache::reset_encoder_cache));
+    }
+
+    if gates.dev_mode {
+        // Development-only
+        router = router
             .route("/collective_rpc", post(collective_rpc::collective_rpc))
             .route(
                 "/init_weight_transfer_engine",

@@ -223,6 +223,11 @@ class BaseFrontendArgs:
     Has no effect on `vllm launch render` or `vllm serve --tokens-only` which
     always register their required endpoints regardless of this flag.
     """
+    enable_cache_reset: bool = False
+    """Register only `/reset_prefix_cache`, `/reset_mm_cache`, and
+    `/reset_encoder_cache`. Off by default. `VLLM_SERVER_DEV_MODE=1` still
+    registers these routes together with the other development endpoints,
+    and this flag does not remove them."""
     fingerprint_mode: Literal["full", "hash", "custom", "none"] = "full"
     """Controls the `system_fingerprint` field on responses.
 

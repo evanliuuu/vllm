@@ -1033,6 +1033,63 @@ async fn scale_out_generate_route_follows_api_server_options() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
+/// `--enable-cache-reset` registers only the cache reset routes.
+/// Development mode still registers them, once, with the other dev routes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn cache_reset_routes_follow_enable_cache_reset() {
+    // A registered POST-only route answers GET with 405.
+    for (enable_cache_reset, server_dev_mode, cache_status, dev_status) in [
+        (false, false, StatusCode::NOT_FOUND, StatusCode::NOT_FOUND),
+        (
+            true,
+            false,
+            StatusCode::METHOD_NOT_ALLOWED,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            false,
+            true,
+            StatusCode::METHOD_NOT_ALLOWED,
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            true,
+            true,
+            StatusCode::METHOD_NOT_ALLOWED,
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+    ] {
+        let (chat, engine_task) = test_chat_with_engine_handle().await;
+        let app = build_router(Arc::new(
+            (AppState::new(vec!["model".to_string()], chat).with_engine_core_client())
+                .with_api_server_options(ApiServerOptions {
+                    enable_cache_reset,
+                    server_dev_mode,
+                    ..Default::default()
+                }),
+        ));
+
+        for (uri, expected) in [
+            ("/reset_prefix_cache", cache_status),
+            ("/collective_rpc", dev_status),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).expect("build request"))
+                .await
+                .expect("call app");
+            assert_eq!(
+                response.status(),
+                expected,
+                "{uri} enable_cache_reset={enable_cache_reset} server_dev_mode={server_dev_mode}"
+            );
+        }
+
+        engine_task.abort_and_join().await;
+    }
+}
+
 /// `VLLM_SERVER_DEV_MODE` reaches the router through `ApiServerOptions`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
@@ -1894,6 +1951,7 @@ where
                 dev_mode: true,
                 runtime_lora_updating: true,
                 scale_out: true,
+                cache_reset: false,
             },
         ),
         engine_task,
