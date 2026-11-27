@@ -1395,6 +1395,45 @@ fn log_error_stack_defaults_to_server_dev_mode() {
     ));
 }
 
+/// `--enable-cache-reset` falls back to `VLLM_SERVER_DEV_MODE`.
+/// `--disable-cache-reset` leaves it off while dev mode stays on.
+#[test]
+fn enable_cache_reset_defaults_to_server_dev_mode() {
+    let serve = |extra_args: &[&str]| {
+        let cli =
+            Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].iter().chain(extra_args))
+                .unwrap();
+        let Command::Serve(args) = cli.command else {
+            panic!("expected serve args");
+        };
+        args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args))
+            .server
+            .api_server_options
+            .enable_cache_reset
+    };
+    assert!(!serve(&[]));
+    assert!(serve(&["--enable-cache-reset"]));
+    assert!(serve(&["--server-dev-mode", "1"]));
+    assert!(!serve(&[
+        "--server-dev-mode",
+        "1",
+        "--enable-cache-reset",
+        "false"
+    ]));
+
+    let json = |args_json: &str| {
+        let args: SharedRuntimeArgs = serde_json::from_str(args_json).unwrap();
+        args.api_server_options().enable_cache_reset
+    };
+    assert!(!json(r#"{"model_tag":"Qwen/Qwen3-0.6B"}"#));
+    assert!(json(
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","server_dev_mode":true}"#
+    ));
+    assert!(!json(
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","server_dev_mode":true,"enable_cache_reset":false}"#
+    ));
+}
+
 /// `--enable-scale-out` falls back to `VLLM_SERVER_DEV_MODE`, like
 /// `--log-error-stack`.
 #[test]

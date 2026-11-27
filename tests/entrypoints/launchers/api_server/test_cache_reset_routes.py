@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+import subprocess
+import sys
+
+import pytest
 from fastapi import FastAPI
 
 from vllm.entrypoints.common.cli_args import BaseFrontendArgs
 from vllm.entrypoints.launchers.api_server.routers import register_api_routers
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+pytestmark = pytest.mark.skip_global_cleanup
 
 CACHE_RESET_PATHS = (
     "/reset_prefix_cache",
@@ -53,12 +60,32 @@ def test_enable_cache_reset_registers_only_the_cache_routes(monkeypatch):
     assert set(OTHER_DEV_PATHS).isdisjoint(on)
 
 
-def test_dev_mode_route_surface_is_unchanged(monkeypatch):
+def test_disable_cache_reset_under_dev_mode_removes_only_the_cache_routes(monkeypatch):
     monkeypatch.setenv("VLLM_SERVER_DEV_MODE", "1")
-    baseline = _paths(_parse([]))
+    enabled = _paths(_parse(["--enable-cache-reset"]))
+    disabled = _paths(_parse(["--disable-cache-reset"]))
 
-    for argv in ([], ["--enable-cache-reset"], ["--disable-cache-reset"]):
-        paths = _paths(_parse(argv))
-        assert paths == baseline
-    assert [baseline.count(path) for path in CACHE_RESET_PATHS] == [1, 1, 1]
-    assert set(OTHER_DEV_PATHS) <= set(baseline)
+    assert set(enabled) - set(disabled) == set(CACHE_RESET_PATHS)
+    assert [disabled.count(path) for path in CACHE_RESET_PATHS] == [0, 0, 0]
+    assert set(OTHER_DEV_PATHS) <= set(enabled)
+    assert set(OTHER_DEV_PATHS) <= set(disabled)
+
+
+@pytest.mark.parametrize("dev_mode", ["0", "1"])
+def test_enable_cache_reset_defaults_to_server_dev_mode(dev_mode):
+    code = (
+        "from vllm.entrypoints.common.cli_args import BaseFrontendArgs\n"
+        "from vllm.utils.argparse_utils import FlexibleArgumentParser\n"
+        "parser = BaseFrontendArgs.add_cli_args(FlexibleArgumentParser())\n"
+        "print(parser.parse_args([]).enable_cache_reset,"
+        " parser.parse_args(['--disable-cache-reset']).enable_cache_reset)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=os.environ | {"VLLM_SERVER_DEV_MODE": dev_mode},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert result.stdout.split()[-2:] == [str(dev_mode == "1"), "False"]

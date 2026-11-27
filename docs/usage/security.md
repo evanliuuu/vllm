@@ -276,9 +276,9 @@ This endpoint is **only available when the `--enable-tokenizer-info-endpoint` fl
 
 - `/tokenizer_info` - Get comprehensive tokenizer information including chat templates and configuration
 
-**Cache reset endpoints (`--enable-cache-reset` or `VLLM_SERVER_DEV_MODE=1`):**
+**Cache reset endpoints (`--enable-cache-reset`, default `VLLM_SERVER_DEV_MODE`):**
 
-`--enable-cache-reset` registers only these three routes. It is off by default. `VLLM_SERVER_DEV_MODE=1` also registers them, along with the development endpoints below.
+These routes are off unless `--enable-cache-reset` is set. `VLLM_SERVER_DEV_MODE=1` turns the flag on unless `--disable-cache-reset` is passed. They are not covered by `--api-key`. `POST /reset_prefix_cache?reset_running_requests=true` preempts running requests and moves them to the waiting queue.
 
 - `/reset_prefix_cache` - Reset prefix cache (can disrupt service)
 - `/reset_mm_cache` - Reset multimodal cache (can disrupt service)
@@ -312,7 +312,7 @@ An attacker who can reach the vLLM HTTP server can:
 3. **Access operational controls** to manipulate server state (e.g., pausing generation, updating model weights via `/update_weights`)
 4. **If `--enable-tokenizer-info-endpoint` is set:** Access sensitive tokenizer configuration including chat templates, which may reveal prompt engineering strategies or other implementation details
 5. **If `VLLM_SERVER_DEV_MODE=1` is set:** Execute arbitrary RPC commands via `/collective_rpc`, reset caches, put the engine to sleep, and access detailed server configuration
-6. **If `--enable-cache-reset` is set:** Reset the prefix, multimodal, and encoder caches. This does not enable `/collective_rpc`, sleep, or `/server_info`
+6. **If `--enable-cache-reset` is set:** Reset the prefix, multimodal, and encoder caches without a bearer token. `reset_running_requests=true` on `/reset_prefix_cache` preempts running requests. The flag does not register `/collective_rpc`, sleep, or `/server_info`
 
 ### Recommended Security Practices
 
@@ -324,7 +324,7 @@ An attacker who can reach the vLLM HTTP server can:
 - Cache manipulation that can disrupt service
 - Detailed server configuration disclosure
 
-`--enable-cache-reset` registers only `/reset_prefix_cache`, `/reset_mm_cache`, and `/reset_encoder_cache`. Those routes can still disrupt running requests.
+`--enable-cache-reset` registers only `/reset_prefix_cache`, `/reset_mm_cache`, and `/reset_encoder_cache`. `VLLM_SERVER_DEV_MODE=1` turns it on unless `--disable-cache-reset` is passed. The routes are not covered by `--api-key`. `POST /reset_prefix_cache?reset_running_requests=true` preempts running requests.
 
 Similarly, never enable profiler endpoints in production.
 

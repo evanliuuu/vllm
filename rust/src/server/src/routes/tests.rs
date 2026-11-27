@@ -877,6 +877,7 @@ async fn test_app_with_dev_mode(dev_mode_enabled: bool) -> (axum::Router, MockEn
         RouteGates {
             dev_mode: dev_mode_enabled,
             scale_out: true,
+            cache_reset: dev_mode_enabled,
             ..RouteGates::default()
         },
     );
@@ -1033,32 +1034,30 @@ async fn scale_out_generate_route_follows_api_server_options() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
-/// `--enable-cache-reset` registers only the cache reset routes.
-/// Development mode still registers them, once, with the other dev routes.
+/// Cache reset routes follow `--enable-cache-reset`.
+/// `/collective_rpc`, `/sleep`, and `/server_info` follow dev mode only.
+/// `enable_cache_reset: false` with dev mode on is `--disable-cache-reset`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn cache_reset_routes_follow_enable_cache_reset() {
-    // A registered POST-only route answers GET with 405.
-    for (enable_cache_reset, server_dev_mode, cache_status, dev_status) in [
-        (false, false, StatusCode::NOT_FOUND, StatusCode::NOT_FOUND),
-        (
-            true,
-            false,
-            StatusCode::METHOD_NOT_ALLOWED,
-            StatusCode::NOT_FOUND,
-        ),
-        (
-            false,
-            true,
-            StatusCode::METHOD_NOT_ALLOWED,
-            StatusCode::METHOD_NOT_ALLOWED,
-        ),
-        (
-            true,
-            true,
-            StatusCode::METHOD_NOT_ALLOWED,
-            StatusCode::METHOD_NOT_ALLOWED,
-        ),
+    // The wrong method is 405 when the route is registered and 404 when it is
+    // not. `/server_info` is GET; a registered handler with no snapshot is also
+    // 404, so POST is what shows that the route exists.
+    let cache_paths = [
+        "/reset_prefix_cache",
+        "/reset_mm_cache",
+        "/reset_encoder_cache",
+    ];
+    let dev_paths = [
+        ("/collective_rpc", "GET"),
+        ("/sleep", "GET"),
+        ("/server_info", "POST"),
+    ];
+    for (enable_cache_reset, server_dev_mode, cache_present, dev_present) in [
+        (false, false, false, false),
+        (true, false, true, false),
+        (false, true, false, true),
+        (true, true, true, true),
     ] {
         let (chat, engine_task) = test_chat_with_engine_handle().await;
         let app = build_router(Arc::new(
@@ -1070,18 +1069,46 @@ async fn cache_reset_routes_follow_enable_cache_reset() {
                 }),
         ));
 
-        for (uri, expected) in [
-            ("/reset_prefix_cache", cache_status),
-            ("/collective_rpc", dev_status),
-        ] {
+        let status = |present| {
+            if present {
+                StatusCode::METHOD_NOT_ALLOWED
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        };
+        for uri in cache_paths {
             let response = app
                 .clone()
-                .oneshot(Request::builder().uri(uri).body(Body::empty()).expect("build request"))
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .expect("build request"),
+                )
                 .await
                 .expect("call app");
             assert_eq!(
                 response.status(),
-                expected,
+                status(cache_present),
+                "{uri} enable_cache_reset={enable_cache_reset} server_dev_mode={server_dev_mode}"
+            );
+        }
+        for (uri, method) in dev_paths {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .expect("build request"),
+                )
+                .await
+                .expect("call app");
+            assert_eq!(
+                response.status(),
+                status(dev_present),
                 "{uri} enable_cache_reset={enable_cache_reset} server_dev_mode={server_dev_mode}"
             );
         }
@@ -1825,6 +1852,7 @@ async fn test_dev_mode_app_with_ready(
         ),
         RouteGates {
             dev_mode: true,
+            cache_reset: true,
             ..RouteGates::default()
         },
     );
@@ -1951,7 +1979,7 @@ where
                 dev_mode: true,
                 runtime_lora_updating: true,
                 scale_out: true,
-                cache_reset: false,
+                cache_reset: true,
             },
         ),
         engine_task,

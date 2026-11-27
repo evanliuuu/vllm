@@ -98,7 +98,7 @@ struct RouteGates {
     runtime_lora_updating: bool,
     /// `--enable-scale-out`: scale-out routes, which answer 403 when disabled.
     scale_out: bool,
-    /// `--enable-cache-reset`: cache reset routes, also registered in dev mode.
+    /// `--enable-cache-reset`. Defaults to dev mode.
     cache_reset: bool,
 }
 
@@ -124,7 +124,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     // engine-core client directly, so they are only served over an
     // `EngineCoreLlm`.
     let has_engine_core = state.has_engine_core_client();
-    gates.cache_reset = (gates.dev_mode || gates.cache_reset) && has_engine_core;
+    gates.cache_reset &= has_engine_core;
     gates.dev_mode &= has_engine_core;
     gates.runtime_lora_updating &= has_engine_core;
 

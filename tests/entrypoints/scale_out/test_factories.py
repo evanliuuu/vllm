@@ -44,6 +44,7 @@ def registered_paths(
     args = Namespace(
         tokens_only=tokens_only,
         enable_scale_out=enable_scale_out,
+        enable_cache_reset=False,
         enable_fault_tolerance=False,
     )
     app.state.args = args

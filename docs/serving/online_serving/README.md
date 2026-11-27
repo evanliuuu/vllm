@@ -212,7 +212,7 @@ When using the flag VLLM_SERVER_DEV_MODE=1, you enable development endpoints.
 
 **SECURITY WARNING: These endpoints should NOT be used in production!**
 
-`--enable-cache-reset` registers only the three cache reset routes below. It is off by default. `VLLM_SERVER_DEV_MODE=1` registers those routes together with every other development endpoint on this page.
+Cache reset routes are off by default. Set `--enable-cache-reset` to register the three routes below. `VLLM_SERVER_DEV_MODE=1` turns the flag on unless `--disable-cache-reset` is passed. These routes are not covered by `--api-key`. `POST /reset_prefix_cache?reset_running_requests=true` preempts running requests and moves them to the waiting queue.
 
 ### Cache Management APIs
 
