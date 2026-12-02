@@ -1572,3 +1572,94 @@ def test_json_object_function_body_is_the_arguments(
     )
     assert collect_function_name(results) == "interviewer_review_get"
     assert json.loads(collect_tool_arguments(results)) == expected
+
+
+@pytest.mark.parametrize("parser_name", ["mimo", "qwen3"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "[1, 2]",
+        '"just a string"',
+        "null",
+        "{not json}",
+        "   ",
+        '{"a": 1}{"b": 2}',
+    ],
+)
+@pytest.mark.parametrize("chunk_size", [1, 1000])
+def test_non_object_json_function_body_stays_empty(
+    mock_tokenizer, mock_request, parser_name, body, chunk_size
+):
+    """A function body that is not one JSON object still has empty arguments."""
+    from vllm.parser.mimo import MiMoParser
+    from vllm.parser.qwen3 import Qwen3Parser
+
+    cls = MiMoParser if parser_name == "mimo" else Qwen3Parser
+    text = f"<tool_call><function=f>{body}</function></tool_call>"
+
+    def make_parser():
+        return cls(mock_tokenizer, chat_template_kwargs={"enable_thinking": False})
+
+    result = make_parser().extract_tool_calls(text, mock_request)
+    assert json.loads(result.tool_calls[0].function.arguments) == {}
+
+    results = simulate_tool_streaming(
+        make_parser(),
+        mock_request,
+        [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)],
+    )
+    assert json.loads(collect_tool_arguments(results)) == {}
+
+
+@pytest.mark.parametrize("parser_name", ["mimo", "qwen3"])
+@pytest.mark.parametrize("chunk_size", [1, 1000])
+def test_parameter_tags_win_over_a_json_object_in_the_same_body(
+    mock_tokenizer, mock_request, parser_name, chunk_size
+):
+    """Parameter tags are the arguments when a JSON object shares the body."""
+    from vllm.parser.mimo import MiMoParser
+    from vllm.parser.qwen3 import Qwen3Parser
+
+    cls = MiMoParser if parser_name == "mimo" else Qwen3Parser
+    text = (
+        "<tool_call><function=f><parameter=name>Charlie</parameter>"
+        '{"extra": 1}</function></tool_call>'
+    )
+
+    def make_parser():
+        return cls(mock_tokenizer, chat_template_kwargs={"enable_thinking": False})
+
+    result = make_parser().extract_tool_calls(text, mock_request)
+    assert json.loads(result.tool_calls[0].function.arguments) == {"name": "Charlie"}
+
+    results = simulate_tool_streaming(
+        make_parser(),
+        mock_request,
+        [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)],
+    )
+    assert json.loads(collect_tool_arguments(results)) == {"name": "Charlie"}
+
+
+@pytest.mark.parametrize("parser_name", ["mimo", "qwen3"])
+def test_incomplete_json_object_body_is_not_completed(
+    mock_tokenizer, mock_request, parser_name
+):
+    """A cut-off JSON object is not turned into a finished arguments object."""
+    from vllm.parser.mimo import MiMoParser
+    from vllm.parser.qwen3 import Qwen3Parser
+
+    cls = MiMoParser if parser_name == "mimo" else Qwen3Parser
+    text = '<tool_call><function=f>{"name": "Char"'
+
+    def make_parser():
+        return cls(mock_tokenizer, chat_template_kwargs={"enable_thinking": False})
+
+    result = make_parser().extract_tool_calls(text, mock_request)
+    assert json.loads(result.tool_calls[0].function.arguments) == {}
+
+    results = simulate_tool_streaming(
+        make_parser(),
+        mock_request,
+        [text[i : i + 1] for i in range(0, len(text), 1)],
+    )
+    assert collect_tool_arguments(results) == ""

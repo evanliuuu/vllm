@@ -3,7 +3,6 @@
 """MiMo's compact XML parameters contain verbatim string values."""
 
 import functools
-import json
 from dataclasses import replace
 
 from vllm.parser.qwen3 import (
@@ -12,6 +11,7 @@ from vllm.parser.qwen3 import (
     CHATML_TURN_BOUNDARIES,
     Qwen3Parser,
     _param_value_extender,
+    _render_tool_arguments,
     qwen3_config,
 )
 
@@ -22,7 +22,7 @@ def _mimo_arg_converter(raw_args: str, partial: bool) -> str:
         match = _PARTIAL_PARAM_RE.search(_PARAM_RE.sub("", raw_args))
         if match and match.group(1):
             params[match.group(1)] = match.group(2)
-    return json.dumps(params, ensure_ascii=False)
+    return _render_tool_arguments(params, raw_args, partial)
 
 
 class MiMoParser(Qwen3Parser):
