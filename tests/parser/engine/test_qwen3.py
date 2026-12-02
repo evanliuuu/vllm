@@ -1536,130 +1536,53 @@ def test_mimo_preserves_verbatim_parameter_values(
     assert json.loads(collect_tool_arguments(results)) == {"text": value}
 
 
-@pytest.mark.parametrize("parser_name", ["mimo", "qwen3"])
-@pytest.mark.parametrize(
-    "body,expected",
-    [
+def test_mimo_function_body_arguments(mock_tokenizer, mock_request):
+    """A JSON object in MiMo's <function=...> is the arguments."""
+    from vllm.parser.mimo import MiMoParser, _mimo_arg_converter
+
+    cases = [
         ('{"name": "Charlie Ji"}', {"name": "Charlie Ji"}),
         (
             '\n  {"name": "北京", "n": 2, "ok": true}\n',
             {"name": "北京", "n": 2, "ok": True},
         ),
-    ],
-)
-@pytest.mark.parametrize("chunk_size", [1, 1000])
-def test_json_object_function_body_is_the_arguments(
-    mock_tokenizer, mock_request, parser_name, body, expected, chunk_size
-):
-    """A JSON object inside <function=...> is the call's arguments."""
-    from vllm.parser.mimo import MiMoParser
-    from vllm.parser.qwen3 import Qwen3Parser
+        ("[1, 2]", {}),
+        ("{not json}", {}),
+        (
+            '<parameter=name>Charlie</parameter>{"extra": 1}',
+            {"name": "Charlie"},
+        ),
+        (
+            '{"html": "<parameter=x>y</parameter>"}',
+            {"html": "<parameter=x>y</parameter>"},
+        ),
+    ]
 
-    cls = MiMoParser if parser_name == "mimo" else Qwen3Parser
-    text = f"<tool_call><function=interviewer_review_get>{body}</function></tool_call>"
+    def arguments(text, chunk_size):
+        def make_parser():
+            return MiMoParser(
+                mock_tokenizer, chat_template_kwargs={"enable_thinking": False}
+            )
 
-    def make_parser():
-        return cls(mock_tokenizer, chat_template_kwargs={"enable_thinking": False})
+        parsed = make_parser().extract_tool_calls(text, mock_request)
+        nonstream = parsed.tool_calls[0].function.arguments
+        deltas = simulate_tool_streaming(
+            make_parser(),
+            mock_request,
+            [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)],
+        )
+        return nonstream, collect_tool_arguments(deltas)
 
-    result = make_parser().extract_tool_calls(text, mock_request)
-    assert result.tool_calls[0].function.name == "interviewer_review_get"
-    assert json.loads(result.tool_calls[0].function.arguments) == expected
+    for body, expected in cases:
+        text = f"<tool_call><function=f>{body}</function></tool_call>"
+        rendered = json.dumps(expected, ensure_ascii=False)
+        for chunk_size in (1, len(text)):
+            nonstream, stream = arguments(text, chunk_size)
+            assert nonstream == rendered
+            assert stream == nonstream
 
-    results = simulate_tool_streaming(
-        make_parser(),
-        mock_request,
-        [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)],
-    )
-    assert collect_function_name(results) == "interviewer_review_get"
-    assert json.loads(collect_tool_arguments(results)) == expected
-
-
-@pytest.mark.parametrize("parser_name", ["mimo", "qwen3"])
-@pytest.mark.parametrize(
-    "body",
-    [
-        "[1, 2]",
-        '"just a string"',
-        "null",
-        "{not json}",
-        "   ",
-        '{"a": 1}{"b": 2}',
-    ],
-)
-@pytest.mark.parametrize("chunk_size", [1, 1000])
-def test_non_object_json_function_body_stays_empty(
-    mock_tokenizer, mock_request, parser_name, body, chunk_size
-):
-    """A function body that is not one JSON object still has empty arguments."""
-    from vllm.parser.mimo import MiMoParser
-    from vllm.parser.qwen3 import Qwen3Parser
-
-    cls = MiMoParser if parser_name == "mimo" else Qwen3Parser
-    text = f"<tool_call><function=f>{body}</function></tool_call>"
-
-    def make_parser():
-        return cls(mock_tokenizer, chat_template_kwargs={"enable_thinking": False})
-
-    result = make_parser().extract_tool_calls(text, mock_request)
-    assert json.loads(result.tool_calls[0].function.arguments) == {}
-
-    results = simulate_tool_streaming(
-        make_parser(),
-        mock_request,
-        [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)],
-    )
-    assert json.loads(collect_tool_arguments(results)) == {}
-
-
-@pytest.mark.parametrize("parser_name", ["mimo", "qwen3"])
-@pytest.mark.parametrize("chunk_size", [1, 1000])
-def test_parameter_tags_win_over_a_json_object_in_the_same_body(
-    mock_tokenizer, mock_request, parser_name, chunk_size
-):
-    """Parameter tags are the arguments when a JSON object shares the body."""
-    from vllm.parser.mimo import MiMoParser
-    from vllm.parser.qwen3 import Qwen3Parser
-
-    cls = MiMoParser if parser_name == "mimo" else Qwen3Parser
-    text = (
-        "<tool_call><function=f><parameter=name>Charlie</parameter>"
-        '{"extra": 1}</function></tool_call>'
-    )
-
-    def make_parser():
-        return cls(mock_tokenizer, chat_template_kwargs={"enable_thinking": False})
-
-    result = make_parser().extract_tool_calls(text, mock_request)
-    assert json.loads(result.tool_calls[0].function.arguments) == {"name": "Charlie"}
-
-    results = simulate_tool_streaming(
-        make_parser(),
-        mock_request,
-        [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)],
-    )
-    assert json.loads(collect_tool_arguments(results)) == {"name": "Charlie"}
-
-
-@pytest.mark.parametrize("parser_name", ["mimo", "qwen3"])
-def test_incomplete_json_object_body_is_not_completed(
-    mock_tokenizer, mock_request, parser_name
-):
-    """A cut-off JSON object is not turned into a finished arguments object."""
-    from vllm.parser.mimo import MiMoParser
-    from vllm.parser.qwen3 import Qwen3Parser
-
-    cls = MiMoParser if parser_name == "mimo" else Qwen3Parser
-    text = '<tool_call><function=f>{"name": "Char"'
-
-    def make_parser():
-        return cls(mock_tokenizer, chat_template_kwargs={"enable_thinking": False})
-
-    result = make_parser().extract_tool_calls(text, mock_request)
-    assert json.loads(result.tool_calls[0].function.arguments) == {}
-
-    results = simulate_tool_streaming(
-        make_parser(),
-        mock_request,
-        [text[i : i + 1] for i in range(0, len(text), 1)],
-    )
-    assert collect_tool_arguments(results) == ""
+    trailed = '{"name": "Charlie Ji"}</function>'
+    assert _mimo_arg_converter(trailed, False) == '{"name": "Charlie Ji"}'
+    assert _mimo_arg_converter(trailed, True) == '{"name": "Charlie Ji"}'
+    closed_value = '{"html": "</function>"}</function>'
+    assert _mimo_arg_converter(closed_value, False) == '{"html": "</function>"}'

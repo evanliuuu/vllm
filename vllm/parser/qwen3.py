@@ -11,8 +11,7 @@ Qwen3 XML tool call format::
     </tool_call>
 
 The argument body consists of `<parameter=NAME>VALUE</parameter>` tags.
-The `_qwen3_arg_converter` parses these into a JSON object. A finished body
-with no parameter tags is the arguments when that body is a JSON object.
+The `_qwen3_arg_converter` parses these into a JSON object.
 """
 
 from __future__ import annotations
@@ -117,20 +116,6 @@ def _qwen3_parse_params(
     return params, open_param
 
 
-def _render_tool_arguments(params: dict[str, str], raw_args: str, partial: bool) -> str:
-    """Use a finished JSON-object body when it has no parameter tags."""
-    if not params and not partial:
-        body = raw_args.strip()
-        if body.startswith("{"):
-            try:
-                parsed = json.loads(body)
-            except json.JSONDecodeError:
-                parsed = None
-            if isinstance(parsed, dict):
-                return json.dumps(parsed, ensure_ascii=False)
-    return json.dumps(params, ensure_ascii=False)
-
-
 def _qwen3_arg_converter(
     raw_args: str, partial: bool, closed: _ClosedParams | None = None
 ) -> str:
@@ -138,7 +123,7 @@ def _qwen3_arg_converter(
     if open_param is not None and open_param.group(1):
         params[open_param.group(1)] = _trim_wrapping_newlines(open_param.group(2))
 
-    return _render_tool_arguments(params, raw_args, partial)
+    return json.dumps(params, ensure_ascii=False)
 
 
 # What ends an open value in ``_PARAM_RE``: a closing tag or the next opener.
