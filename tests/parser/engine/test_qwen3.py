@@ -1534,3 +1534,41 @@ def test_mimo_preserves_verbatim_parameter_values(
     )
     assert collect_function_name(results) == "run"
     assert json.loads(collect_tool_arguments(results)) == {"text": value}
+
+
+@pytest.mark.parametrize("parser_name", ["mimo", "qwen3"])
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ('{"name": "Charlie Ji"}', {"name": "Charlie Ji"}),
+        (
+            '\n  {"name": "北京", "n": 2, "ok": true}\n',
+            {"name": "北京", "n": 2, "ok": True},
+        ),
+    ],
+)
+@pytest.mark.parametrize("chunk_size", [1, 1000])
+def test_json_object_function_body_is_the_arguments(
+    mock_tokenizer, mock_request, parser_name, body, expected, chunk_size
+):
+    """A JSON object inside <function=...> is the call's arguments."""
+    from vllm.parser.mimo import MiMoParser
+    from vllm.parser.qwen3 import Qwen3Parser
+
+    cls = MiMoParser if parser_name == "mimo" else Qwen3Parser
+    text = f"<tool_call><function=interviewer_review_get>{body}</function></tool_call>"
+
+    def make_parser():
+        return cls(mock_tokenizer, chat_template_kwargs={"enable_thinking": False})
+
+    result = make_parser().extract_tool_calls(text, mock_request)
+    assert result.tool_calls[0].function.name == "interviewer_review_get"
+    assert json.loads(result.tool_calls[0].function.arguments) == expected
+
+    results = simulate_tool_streaming(
+        make_parser(),
+        mock_request,
+        [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)],
+    )
+    assert collect_function_name(results) == "interviewer_review_get"
+    assert json.loads(collect_tool_arguments(results)) == expected
