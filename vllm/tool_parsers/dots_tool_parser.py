@@ -215,6 +215,71 @@ class DotsToolParser(ToolParser):
             return None
         return name, arguments
 
+    def _find_block_end(
+        self, text: str, body_start: int, delta: int | None = None
+    ) -> int:
+        """Index of this block's end tag, or -1 while its body is unfinished.
+
+        Streaming passes the new delta's length and does not scan when that
+        tail cannot hold either token. One `raw_decode` on the absolute index
+        decides a JSON body. Invoke and parameter tags decide an XML body. A
+        value still open at the end of `text` stays held, unless a later call
+        has already started.
+        """
+        end = self.tool_call_end_token
+        start = self.tool_call_start_token
+        if delta is not None:
+            step = max(delta, 0)
+            origin = max(body_start, len(text) - step - len(end) + 1)
+            if text.find(end, origin) < 0 and text.find(start, origin) < 0:
+                # A control character cannot continue a JSON string. Re-check
+                # an end tag that the new text has already pushed out of the tail.
+                fresh = text[len(text) - step :] if step else ""
+                if not any(char < " " for char in fresh):
+                    return -1
+        first = text.find(end, body_start)
+        if first < 0:
+            return -1
+        idx = body_start
+        while idx < len(text) and text[idx].isspace():
+            idx += 1
+        if idx >= len(text):
+            return -1
+        head = text[idx]
+        if head == "{":
+            json_end, truncated = _json_end(text, idx)
+            if json_end >= 0:
+                return text.find(end, json_end)
+            hold = truncated
+        elif head == "<":
+            found = _xml_end(text, idx, end)
+            if found >= 0:
+                return found
+            hold = found == -1
+        else:
+            return first
+        if text.find(start, first + len(end)) >= 0:
+            return first
+        return -1 if hold else first
+
+    def _iter_blocks(self, text: str):
+        pos = 0
+        start_tok = self.tool_call_start_token
+        end_tok = self.tool_call_end_token
+        while True:
+            start = text.find(start_tok, pos)
+            if start < 0:
+                return
+            end = self._find_block_end(text, start + len(start_tok))
+            if end < 0:
+                return
+            match = self._block_regex.fullmatch(text, start, end + len(end_tok))
+            if match is None:
+                pos = start + len(start_tok)
+                continue
+            yield match
+            pos = match.end()
+
     def extract_tool_calls(
         self,
         model_output: str,
@@ -229,7 +294,7 @@ class DotsToolParser(ToolParser):
             )
 
         tool_calls: list[ToolCall] = []
-        for block in self._block_regex.finditer(model_output):
+        for block in self._iter_blocks(model_output):
             try:
                 for parsed in self._parse_block(block.group(1), request.tools):
                     validated = self._validated_call(parsed, request.tools)
@@ -369,8 +434,10 @@ class DotsToolParser(ToolParser):
                 normal_parts.append(self._buffer[:marker_index])
                 self._buffer = self._buffer[marker_index:]
 
-            end_index = self._buffer.find(
-                self.tool_call_end_token, len(self.tool_call_start_token)
+            end_index = self._find_block_end(
+                self._buffer,
+                len(self.tool_call_start_token),
+                len(delta_text),
             )
             if end_index == -1:
                 self._stream_complete_json_body(request.tools, tool_calls)
@@ -432,3 +499,75 @@ class DotsToolParser(ToolParser):
         normal_text = self._buffer.replace(self.tool_call_end_token, "")
         self._buffer = ""
         return normal_text
+
+
+_PARAM_OPEN = "<parameter"
+_PARAM_CLOSE = "</parameter>"
+_INVOKE_OPEN = "<invoke"
+_INVOKE_CLOSE = "</invoke>"
+_TAG_BOUNDARY = " \t\r\n>/"
+
+
+def _json_end(text: str, idx: int) -> tuple[int, bool]:
+    """Return `(end, truncated)` for the JSON value starting at `idx`.
+
+    `end` is -1 when decoding fails. `truncated` is true when the value is
+    still open at the end of `text`.
+    """
+    try:
+        _, end = json.JSONDecoder().raw_decode(text, idx)
+    except json.JSONDecodeError as exc:
+        truncated = exc.msg.startswith("Unterminated")
+        return -1, truncated
+    return end, False
+
+
+def _xml_end(text: str, start: int, end_tok: str) -> int:
+    """Index of `end_tok` once invoke and parameter tags are closed.
+
+    Returns -1 while a tag is still open at the end of `text`, and -2 when
+    the markup closes a tag that is not open.
+    """
+    i, n = start, len(text)
+    invoke = 0
+    param = 0
+    while i < n:
+        if param == 0 and invoke == 0 and text.startswith(end_tok, i):
+            return i
+        if param:
+            if text.startswith(_PARAM_CLOSE, i):
+                param -= 1
+                i += len(_PARAM_CLOSE)
+            else:
+                i += 1
+            continue
+        extra_param = text.startswith(_PARAM_CLOSE, i)
+        extra_invoke = text.startswith(_INVOKE_CLOSE, i) and invoke == 0
+        if extra_param or extra_invoke:
+            return -2
+        if text.startswith(_INVOKE_CLOSE, i):
+            invoke -= 1
+            i += len(_INVOKE_CLOSE)
+            continue
+        opened = ""
+        for name in (_PARAM_OPEN, _INVOKE_OPEN):
+            if not text.startswith(name, i):
+                continue
+            nxt = i + len(name)
+            if nxt < n and text[nxt] not in _TAG_BOUNDARY:
+                continue
+            opened = name
+            break
+        if not opened:
+            i += 1
+            continue
+        gt = text.find(">", i)
+        if gt < 0:
+            return -1
+        if text[gt - 1] != "/":
+            if opened == _INVOKE_OPEN:
+                invoke += 1
+            else:
+                param += 1
+        i = gt + 1
+    return -1
