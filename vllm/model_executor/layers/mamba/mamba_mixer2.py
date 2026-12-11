@@ -3,6 +3,8 @@
 
 
 import itertools
+import math
+from collections.abc import Sequence
 
 import torch
 from torch import nn
@@ -273,6 +275,30 @@ def mamba_v2_sharded_weight_loader(
     return loader
 
 
+def _as_dt_limit(
+    time_step_limit: Sequence[int | float] | None,
+) -> tuple[float, float]:
+    """Normalize a prefill `dt` clamp. `None` is the open bound `(0, +inf)`."""
+    if time_step_limit is None:
+        return (0.0, float("inf"))
+    ok = (
+        isinstance(time_step_limit, (tuple, list))
+        and len(time_step_limit) == 2
+        and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool)
+            for v in time_step_limit
+        )
+    )
+    if ok:
+        lo, hi = float(time_step_limit[0]), float(time_step_limit[1])
+        if not math.isnan(lo) and not math.isnan(hi) and lo <= hi:
+            return (lo, hi)
+    raise ValueError(
+        "time_step_limit must be a (min, max) pair of real numbers, "
+        f"got {time_step_limit!r}."
+    )
+
+
 # Adapted from transformers.models.mamba.modeling_mamba.MambaMixer
 # --8<-- [start:mamba_mixer2]
 @PluggableLayer.register("mamba_mixer2")
@@ -306,8 +332,11 @@ class MambaMixer2(MambaBase, PluggableLayer):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        time_step_limit: Sequence[int | float] | None = None,
     ):
         super().__init__()
+        # Prefill chunked scan only. Decode does not clamp `dt`.
+        self.dt_limit = _as_dt_limit(time_step_limit)
 
         # For TP, the sharding plan is as follows:
         # - for the conv modules, since
@@ -763,7 +792,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     dt_bias=self.dt_bias,
                     initial_states=initial_states,
                     dt_softplus=True,
-                    dt_limit=(0.0, float("inf")),
+                    dt_limit=self.dt_limit,
                     state_dtype=ssm_state_dtype,
                     final_states_out=final_states if write_final_states else None,
                     final_state_indices=(
@@ -992,7 +1021,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     initial_states=initial_states,
                     return_intermediate_states=has_checkpoints,
                     dt_softplus=True,
-                    dt_limit=(0.0, float("inf")),
+                    dt_limit=self.dt_limit,
                     out=preallocated_ssm_out_p.view(
                         num_prefill_tokens, -1, self.head_dim
                     ),
