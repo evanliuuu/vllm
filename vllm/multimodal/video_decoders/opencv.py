@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import multiprocessing
 import threading
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from contextvars import ContextVar
 from io import BytesIO
 from multiprocessing.connection import Connection
 
@@ -35,6 +37,10 @@ except ImportError:
     vr = PlaceholderModule("cv2").placeholder_attr("videoio_registry")
 
 logger = init_logger(__name__)
+
+_grab_timestamps: ContextVar[list[float] | None] = ContextVar(
+    "_grab_timestamps", default=None
+)
 
 _DECODE_POOL: ProcessPoolExecutor | None = None
 _DECODE_POOL_LOCK = threading.Lock()
@@ -65,12 +71,23 @@ atexit.register(_reset_decode_pool)
 
 
 def _decode_with_budget(conn: Connection, fn, /, *args, **kwargs):
+    charged = False
+
     def charge(num_bytes: int) -> None:
+        nonlocal charged
         conn.send_bytes(str(num_bytes).encode())
-        conn.recv_bytes()  # Wait for the request's budget before allocating frames.
+        reply = conn.recv_bytes()
+        if reply:
+            raise ValueError(reply.decode())
+        charged = True
 
     with conn, charging_sampled_frames(SampledFramesCharge(charge)):
-        return fn(*args, **kwargs)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            if not charged:
+                with contextlib.suppress(OSError):
+                    conn.send_bytes(b"")
 
 
 def _run_in_opencv_decode_process(fn, /, *args, **kwargs):
@@ -87,15 +104,25 @@ def _run_in_opencv_decode_process(fn, /, *args, **kwargs):
             return pool.submit(fn, *args, **kwargs).result()
 
         parent, worker = multiprocessing.Pipe()
-        with parent, worker:
+        try:
             future = pool.submit(_decode_with_budget, worker, fn, *args, **kwargs)
-            # Opening the video can fail before the worker requests a charge.
             while not future.done():
-                if parent.poll(0.1):
-                    charge(int(parent.recv_bytes()))
+                if not parent.poll(0.05):
+                    continue
+                msg = parent.recv_bytes()
+                if not msg:
+                    break
+                try:
+                    charge(int(msg))
+                except ValueError as exc:
+                    parent.send_bytes(str(exc).encode())
+                else:
                     parent.send_bytes(b"")
                     break
-        return future.result()
+            return future.result()
+        finally:
+            parent.close()
+            worker.close()
     except BrokenProcessPool as exc:
         _reset_decode_pool()
         raise ValueError(
@@ -103,6 +130,29 @@ def _run_in_opencv_decode_process(fn, /, *args, **kwargs):
             "the input. The request was rejected to keep the API server "
             "process alive."
         ) from exc
+
+
+def _timestamps_match(
+    header: VideoSourceMetadata,
+    frame_idx: list[int],
+    valid: list[int],
+    timestamps: list[float],
+) -> bool:
+    if (
+        not frame_idx
+        or len(timestamps) != max(frame_idx) + 1
+        or valid != sorted(set(frame_idx))
+    ):
+        return False
+    fps = header.original_fps
+    return all(int(fps * msec / 1000.0 + 0.5) == i for i, msec in enumerate(timestamps))
+
+
+def _sample_source(loader_cls, metadata, target, sampling_kwargs):
+    source = loader_cls._prepare_source(metadata)
+    return source, loader_cls.compute_frames_index_to_sample(
+        source=source, target=target, **sampling_kwargs
+    )
 
 
 def _decode_opencv_worker(
@@ -117,20 +167,53 @@ def _decode_opencv_worker(
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     check_frame_pixel_limit(width, height)
-    source = loader_cls._prepare_source(
-        OpenCVVideoBackendMixin.get_video_metadata(data, cap=cap)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    fast = not frame_recovery and total > 1 and fps > 0
+    header = (
+        VideoSourceMetadata(total, fps, total / fps)
+        if fast
+        else OpenCVVideoBackendMixin.get_video_metadata(data, cap=cap)
     )
-    frame_idx = loader_cls.compute_frames_index_to_sample(
-        source=source, target=target, **sampling_kwargs
-    )
-    # OpenCV reads each distinct index once.
-    charge_sampled_frames(len(set(frame_idx)), width, height)
-    frames, valid = loader_cls.read_frames(
-        cap,
-        frame_idx,
-        total_frames_num=source.total_frames_num,
-        frame_recovery=frame_recovery,
-    )
+    source, frame_idx = _sample_source(loader_cls, header, target, sampling_kwargs)
+    if fast and (not frame_idx or max(frame_idx) != total - 1):
+        fast = False
+        header = OpenCVVideoBackendMixin.get_video_metadata(data, cap=cap)
+        source, frame_idx = _sample_source(loader_cls, header, target, sampling_kwargs)
+    try:
+        charge_sampled_frames(len(set(frame_idx)), width, height)
+    except ValueError:
+        if not fast:
+            raise
+        fast = False
+        header = OpenCVVideoBackendMixin.get_video_metadata(data, cap=cap)
+        source, frame_idx = _sample_source(loader_cls, header, target, sampling_kwargs)
+        charge_sampled_frames(len(set(frame_idx)), width, height)
+    timestamps: list[float] = []
+    token = _grab_timestamps.set(timestamps) if fast else None
+    try:
+        frames, valid = loader_cls.read_frames(
+            cap,
+            frame_idx,
+            total_frames_num=source.total_frames_num,
+            frame_recovery=frame_recovery,
+        )
+    finally:
+        if token is not None:
+            _grab_timestamps.reset(token)
+    if fast and not _timestamps_match(header, frame_idx, valid, timestamps):
+        confirmed = OpenCVVideoBackendMixin.get_video_metadata(data, cap=cap)
+        if confirmed != header:
+            source, frame_idx = _sample_source(
+                loader_cls, confirmed, target, sampling_kwargs
+            )
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            frames, valid = loader_cls.read_frames(
+                cap,
+                frame_idx,
+                total_frames_num=source.total_frames_num,
+                frame_recovery=frame_recovery,
+            )
     return frames, source, frame_idx, valid
 
 
@@ -375,6 +458,7 @@ class OpenCVVideoBackendMixin:
 
         i = 0
         valid_frame_indices = []
+        timestamps = _grab_timestamps.get()
         for idx in range(max_frame_idx + 1):
             ok = cap.grab()
             if not ok:
@@ -386,6 +470,8 @@ class OpenCVVideoBackendMixin:
                         idx,
                     )
                 continue
+            if timestamps is not None:
+                timestamps.append(float(cap.get(cv2.CAP_PROP_POS_MSEC)))
             if idx in frame_indices:
                 ret, frame = cap.retrieve()
                 if ret:

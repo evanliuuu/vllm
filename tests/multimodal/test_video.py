@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import concurrent.futures
+import io
 import itertools
 import os
 import subprocess
 import sys
 import threading
 from contextlib import ExitStack, contextmanager
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+import av
+import cv2
 import numpy as np
 import numpy.typing as npt
 import pytest
@@ -18,8 +23,12 @@ from PIL import Image
 from transformers import AutoVideoProcessor, Qwen3VLVideoProcessor
 from transformers.video_utils import VideoMetadata
 
+from vllm import envs
 from vllm.assets.base import get_vllm_public_assets
 from vllm.models.minimax_m3.common.mm_preprocess import MiniMaxM3VideoBackend
+from vllm.multimodal.media.base import MediaDecodedBudget
+from vllm.multimodal.media.image import ImageMediaIO
+from vllm.multimodal.media.video import VideoMediaIO
 from vllm.multimodal.video import (
     PYNVVIDEOCODEC_VIDEO_BACKEND,
     VIDEO_LOADER_REGISTRY,
@@ -39,6 +48,10 @@ from vllm.multimodal.video import (
 )
 from vllm.multimodal.video_decoders import decode_video, resolve_video_backend_kwargs
 from vllm.multimodal.video_decoders import opencv as opencv_decoders
+from vllm.multimodal.video_decoders.base import (
+    SampledFramesCharge,
+    charging_sampled_frames,
+)
 from vllm.multimodal.video_decoders.opencv import OpenCVVideoBackendMixin
 from vllm.multimodal.video_decoders.pynvvideocodec import (
     PYNVVIDEOCODEC_DECODE_BATCH_SIZE,
@@ -1385,6 +1398,14 @@ def test_qwen3_vl_unknown_source_fps_matches_hf(
     """An unknown source fps (reported as 0) samples like HF's fps=None, and
     the metadata carries the fps HF assumes, which the frame timestamps use."""
     get_video_metadata = OpenCVVideoBackendMixin.get_video_metadata
+    real_get = cv2.VideoCapture.get
+
+    def cap_get(self, prop, *args, **kwargs):
+        if prop == cv2.CAP_PROP_FPS:
+            return 0.0
+        return real_get(self, prop, *args, **kwargs)
+
+    monkeypatch.setattr(cv2.VideoCapture, "get", cap_get)
 
     def unknown_fps(data, **kwargs) -> VideoSourceMetadata:
         return get_video_metadata(data, **kwargs)._replace(
@@ -2618,3 +2639,241 @@ def test_clef_omni_backend_samples_reference_frames(tmp_path):
     assert metadata["do_sample_frames"] is False
     for frame, idx in zip(frames, [0, 15, 30, 45]):
         assert abs(round(float(np.asarray(frame).mean())) - idx) <= 1
+
+
+def _h264_pts(pts_ms: list[int], *, rate: int = 25) -> bytes:
+    buf = io.BytesIO()
+    millisecond = Fraction(1, 1000)
+    with av.open(buf, "w", format="mp4") as container:
+        stream = container.add_stream("libx264", rate=rate)
+        stream.codec_context.width = 32
+        stream.codec_context.height = 32
+        stream.codec_context.pix_fmt = "yuv420p"
+        stream.time_base = stream.codec_context.time_base = millisecond
+        stream.codec_context.options = {"bf": "0"}
+        for index, pts in enumerate(pts_ms):
+            image = np.full((32, 32, 3), index % 256, np.uint8)
+            frame = av.VideoFrame.from_ndarray(image, format="rgb24")
+            frame.pts = pts
+            frame.time_base = millisecond
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return buf.getvalue()
+
+
+def _budgeted_video_io(**kwargs) -> tuple[VideoMediaIO, MediaDecodedBudget]:
+    budget = MediaDecodedBudget()
+    kwargs.setdefault("num_frames", -1)
+    return VideoMediaIO(ImageMediaIO(decoded_budget=budget), **kwargs), budget
+
+
+def _zero_mdat_tail(data: bytes, frac: float) -> bytes:
+    buf = bytearray(data)
+    offset = 0
+    while offset + 8 <= len(buf):
+        size = int.from_bytes(buf[offset : offset + 4], "big")
+        if buf[offset + 4 : offset + 8] == b"mdat" and size >= 8:
+            payload = offset + 8
+            cut = payload + int((size - 8) * (1 - frac))
+            buf[cut : offset + size] = b"\x00" * (offset + size - cut)
+            break
+        if size < 8:
+            break
+        offset += size
+    return bytes(buf)
+
+
+def _exit_after_open() -> None:
+    os._exit(1)
+
+
+def test_opencv_constant_rate_keeps_frame_markers(monkeypatch: pytest.MonkeyPatch):
+    """A constant-rate clip is returned whole, and the budget matches it."""
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 8 << 20)
+    data = create_long_gop_video(num_frames=16, fps=8, width=32, height=32)
+    video_io, budget = _budgeted_video_io()
+    frames, metadata = video_io.load_bytes(data).media
+
+    assert metadata["total_num_frames"] == 16
+    assert metadata["frames_indices"] == list(range(16))
+    green = frames[..., 1].reshape(16, -1).mean(axis=1)
+    np.testing.assert_allclose(green, np.arange(16), atol=5)
+    assert budget.used == frames.nbytes
+
+
+def test_opencv_midstream_gap_uses_probe_count(monkeypatch: pytest.MonkeyPatch):
+    """Frames after a mid-stream gap must not keep the header count."""
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 8 << 20)
+    pts = [40 * i for i in range(40)]
+    for index in range(30, 40):
+        pts[index] += 500
+    video_io, _budget = _budgeted_video_io()
+    frames, metadata = video_io.load_bytes(_h264_pts(pts)).media
+
+    assert metadata["total_num_frames"] == frames.shape[0] == 34
+    assert metadata["frames_indices"] == list(range(34))
+
+
+def test_opencv_zeroed_tail_sparse_sample_matches_probe(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A sparse sample of a truncated tail uses the readable frame count."""
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 8 << 20)
+    data = _zero_mdat_tail(
+        create_long_gop_video(num_frames=61, fps=24, width=32, height=32), 0.2
+    )
+    probed = OpenCVVideoBackendMixin.get_video_metadata(data)
+    assert probed.total_frames_num < 61
+    video_io, _budget = _budgeted_video_io(num_frames=6)
+    frames, metadata = video_io.load_bytes(data).media
+
+    assert metadata["total_num_frames"] == probed.total_frames_num
+    assert frames.shape[0] == len(metadata["frames_indices"]) == 6
+    assert max(metadata["frames_indices"]) == probed.total_frames_num - 1
+
+
+def test_opencv_trimmed_clip_fits_under_header_budget(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """15 visible frames pass a budget the 40-frame header does not."""
+    frame_bytes = 64 * 64 * 3
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 32 * frame_bytes)
+    data, visible = create_edit_list_trimmed_video(num_frames=40, trim_start_frame=25)
+    video_io, budget = _budgeted_video_io()
+    loaded = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        frames, metadata = (
+            loaded.submit(video_io.load_bytes, data).result(timeout=20).media
+        )
+    finally:
+        loaded.shutdown(wait=False, cancel_futures=True)
+
+    assert visible == 15
+    assert metadata["total_num_frames"] == frames.shape[0] == visible
+    green = frames[..., 1].reshape(visible, -1).mean(axis=1)
+    np.testing.assert_allclose(green[0], 25, atol=5)
+    np.testing.assert_allclose(green[-1], 39, atol=5)
+    assert budget.used == frames.nbytes
+
+
+def test_opencv_concurrent_budget_does_not_hang(monkeypatch: pytest.MonkeyPatch):
+    """Four decodes sharing one tight budget all finish."""
+    frame_bytes = 64 * 64 * 3
+    trimmed, _visible = create_edit_list_trimmed_video(
+        num_frames=40, trim_start_frame=25
+    )
+    cfr = create_long_gop_video(num_frames=8, fps=8, width=64, height=64)
+    real_bytes = 3 * 8 * frame_bytes + 15 * frame_bytes
+    assert 40 * frame_bytes > real_bytes
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", real_bytes)
+    video_io, budget = _budgeted_video_io()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    try:
+        futures = [
+            pool.submit(video_io.load_bytes, data) for data in (cfr, cfr, trimmed, cfr)
+        ]
+        loaded = [future.result(timeout=30).media for future in futures]
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    assert sorted(frames.shape[0] for frames, _meta in loaded) == [8, 8, 8, 15]
+    assert budget.used == sum(frames.nbytes for frames, _meta in loaded)
+
+
+def test_opencv_oversized_sample_does_not_decode(monkeypatch: pytest.MonkeyPatch):
+    """A sample larger than the budget raises before any frame is read."""
+    frame_bytes = 640 * 480 * 3
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 16 << 20)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(opencv_decoders, "_get_decode_pool", lambda: pool)
+    data = create_long_gop_video(num_frames=24, fps=8, width=640, height=480)
+    assert 24 * frame_bytes > 16 << 20
+    reads = 0
+    real_read = VideoBackend.read_frames
+
+    def counting_read(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(VideoBackend, "read_frames", counting_read)
+    video_io, budget = _budgeted_video_io()
+    try:
+        with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
+            video_io.load_bytes(data)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    assert reads == 0
+    assert budget.used == 0
+
+
+def test_opencv_worker_crash_does_not_block_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A dead decoder must not stop a later charge on the same budget."""
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 8 << 20)
+    budget = MediaDecodedBudget()
+    with (
+        charging_sampled_frames(SampledFramesCharge(budget.charge)),
+        pytest.raises(ValueError, match="terminated unexpectedly"),
+    ):
+        opencv_decoders._run_in_opencv_decode_process(_exit_after_open)
+
+    done = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        done.submit(budget.charge, 1).result(timeout=2)
+    finally:
+        done.shutdown(wait=False, cancel_futures=True)
+    assert budget.used == 1
+
+
+def test_opencv_bad_bytes_then_a_real_clip(monkeypatch: pytest.MonkeyPatch):
+    """Garbage input fails, and the next budgeted decode still runs."""
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 8 << 20)
+    video_io, budget = _budgeted_video_io()
+    with pytest.raises(ValueError):
+        video_io.load_bytes(b"\x00\x00not-a-video")
+    assert budget.used == 0
+    done = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        frames, _metadata = (
+            done.submit(
+                video_io.load_bytes,
+                create_long_gop_video(num_frames=4, fps=8, width=32, height=32),
+            )
+            .result(timeout=20)
+            .media
+        )
+    finally:
+        done.shutdown(wait=False, cancel_futures=True)
+    assert frames.shape[0] == 4
+
+
+def test_opencv_reread_rewinds_when_probe_leaves_the_capture_at_end(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A probe that changes metadata without rewinding still yields frames."""
+    pts = [40 * i for i in range(40)]
+    for index in range(30, 40):
+        pts[index] += 500
+    data = _h264_pts(pts)
+    real = OpenCVVideoBackendMixin.get_video_metadata
+
+    def unrewound(data, *, cap=None, **kwargs):
+        meta = real(data, cap=cap, **kwargs)
+        if cap is not None:
+            cap.set(cv2.CAP_PROP_POS_AVI_RATIO, 1.0)
+        return meta._replace(original_fps=meta.original_fps + 5)
+
+    monkeypatch.setattr(
+        OpenCVVideoBackendMixin, "get_video_metadata", staticmethod(unrewound)
+    )
+    frames, source, _idx, _valid = opencv_decoders._decode_opencv_worker(
+        VideoBackend, data, VideoTargetMetadata(-1, -1, 300), {}
+    )
+
+    assert frames.shape[0] == source.total_frames_num == 34
+    assert source.original_fps > 19
