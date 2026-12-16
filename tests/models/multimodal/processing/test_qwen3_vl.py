@@ -12,7 +12,8 @@ from unittest.mock import AsyncMock
 import numpy as np
 import pytest
 import torch
-from transformers.models.qwen3_vl import Qwen3VLVideoProcessor
+from transformers.models.qwen3_vl import Qwen3VLProcessor, Qwen3VLVideoProcessor
+from transformers.processing_utils import ProcessorMixin
 
 from vllm import envs
 from vllm.config import ModelConfig
@@ -22,7 +23,10 @@ from vllm.model_executor.models.qwen3_vl import Qwen3VLProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.processing import ProcessorInputs
-from vllm.multimodal.processing.context import BaseProcessingInfo
+from vllm.multimodal.processing.context import (
+    BaseProcessingInfo,
+    InputProcessingContext,
+)
 
 from ...registry import HF_EXAMPLE_MODELS
 from ...utils import build_model_context
@@ -1041,3 +1045,158 @@ def test_video_budget_rejects_num_frames_before_sampling(
     monkeypatch.setattr(np, "linspace", fail_sampling)
     with pytest.raises(VLLMValidationError, match="VLLM_MAX_MEDIA_PREPROCESSING_BYTES"):
         process(64)
+
+
+def _processing_case(
+    case: str,
+) -> tuple[str, dict[str, Any], dict[str, int]]:
+    image = np.zeros((64, 96, 3), dtype=np.uint8)
+    other_image = np.zeros((48, 80, 3), dtype=np.uint8)
+    video = _build_video_mm_data(num_frames=4, width=96, height=64)
+    video["video"][0][1]["do_sample_frames"] = False
+    image_prompt = "<|vision_start|><|image_pad|><|vision_end|>"
+    video_prompt = "<|vision_start|><|video_pad|><|vision_end|>"
+    if case == "image":
+        return (
+            image_prompt * 2 + "Hi",
+            {"image": [image, other_image]},
+            {"image": 2, "video": 0},
+        )
+    if case == "video":
+        return video_prompt + "Hi", video, {"image": 0, "video": 1}
+    if case == "image_and_video":
+        return (
+            image_prompt + video_prompt + "Hi",
+            {"image": [image], "video": video["video"]},
+            {"image": 1, "video": 1},
+        )
+    raise ValueError(case)
+
+
+def _assert_same_processed(got: dict[str, Any], want: dict[str, Any]) -> None:
+    """Prompt ids, placeholders, and HF fields must match exactly."""
+    assert got["prompt_token_ids"] == want["prompt_token_ids"]
+    assert got["mm_placeholders"].keys() == want["mm_placeholders"].keys()
+    for modality, want_items in want["mm_placeholders"].items():
+        got_items = got["mm_placeholders"][modality]
+        assert len(got_items) == len(want_items)
+        for got_item, want_item in zip(got_items, want_items):
+            assert got_item.offset == want_item.offset
+            assert got_item.length == want_item.length
+            if want_item.is_embed is None:
+                assert got_item.is_embed is None
+            else:
+                assert torch.equal(got_item.is_embed, want_item.is_embed)
+    got_data = got["mm_kwargs"].get_data()
+    want_data = want["mm_kwargs"].get_data()
+    assert got_data.keys() == want_data.keys()
+    for key, want_value in want_data.items():
+        got_value = got_data[key]
+        if isinstance(want_value, torch.Tensor):
+            assert isinstance(got_value, torch.Tensor)
+            assert torch.equal(got_value, want_value), key
+        else:
+            assert got_value == want_value, key
+
+
+@pytest.mark.parametrize("case", ["image", "video", "image_and_video"])
+def test_processor_skips_discarded_hf_text(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Skip HF tokenization of text whose ids vLLM drops.
+
+    `ProcessorMixin.__call__` does not read `input_ids` back into the image
+    or video processors, including when a request has both. Pixel values,
+    grids, prompt ids, and placeholders stay the same. An HF `__call__` that
+    reads `input_ids` still receives the dummy text, with video placeholders
+    removed from the image call.
+    """
+    prompt, mm_data, limits = _processing_case(case)
+    ctx = build_model_context(MODEL_ID, limit_mm_per_prompt=limits)
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    hf_processor = processor.info.get_hf_processor()
+    assert type(hf_processor).__call__ is ProcessorMixin.__call__
+
+    hf_calls: list[dict[str, Any]] = []
+    tokenized_in_hf: list[Any] = []
+    in_hf = False
+    orig_call = InputProcessingContext.call_hf_processor
+    orig_tokenize = type(hf_processor.tokenizer).__call__
+
+    def call_hf_processor(self, hf_proc, data, kwargs=None):
+        nonlocal in_hf
+        hf_calls.append(
+            {
+                "has_text": "text" in data,
+                "text": data.get("text"),
+                "images": "images" in data,
+                "videos": "videos" in data,
+            }
+        )
+        in_hf = True
+        try:
+            if kwargs is None:
+                return orig_call(self, hf_proc, data)
+            return orig_call(self, hf_proc, data, kwargs)
+        finally:
+            in_hf = False
+
+    def tokenize(self, text=None, *args, **kwargs):
+        if in_hf:
+            tokenized_in_hf.append(text)
+        return orig_tokenize(self, text, *args, **kwargs)
+
+    monkeypatch.setattr(InputProcessingContext, "call_hf_processor", call_hf_processor)
+    monkeypatch.setattr(type(hf_processor.tokenizer), "__call__", tokenize)
+
+    def run():
+        return processor(
+            prompt,
+            mm_items=processor.info.parse_mm_data(deepcopy(mm_data)),
+            hf_processor_mm_kwargs={},
+        )
+
+    skipped = run()
+    assert hf_calls, "expected an HF processor call"
+    assert all(not call["has_text"] for call in hf_calls)
+    assert tokenized_in_hf == []
+    if case == "image":
+        assert any(call["images"] for call in hf_calls)
+    elif case == "video":
+        assert any(call["videos"] for call in hf_calls)
+    else:
+        assert any(call["images"] for call in hf_calls)
+        assert any(call["videos"] for call in hf_calls)
+    assert skipped["mm_placeholders"]
+    assert len(skipped["prompt_token_ids"]) > 1
+
+    read_input_ids: list[torch.Tensor] = []
+
+    def call_reading_input_ids(self, images=None, text=None, videos=None, **kwargs):
+        if not isinstance(text, str) or not text:
+            raise AssertionError(f"HF processor required text, got {text!r}")
+        out = ProcessorMixin.__call__(
+            self, images=images, text=text, videos=videos, **kwargs
+        )
+        input_ids = out["input_ids"]
+        assert isinstance(input_ids, torch.Tensor) and input_ids.numel() > 0
+        read_input_ids.append(input_ids)
+        return out
+
+    monkeypatch.setattr(Qwen3VLProcessor, "__call__", call_reading_input_ids)
+    hf_calls.clear()
+    tokenized_in_hf.clear()
+    kept = run()
+
+    assert read_input_ids
+    assert tokenized_in_hf
+    assert hf_calls and all(call["has_text"] and call["text"] for call in hf_calls)
+    if case == "image_and_video":
+        image_calls = [call for call in hf_calls if call["images"]]
+        video_calls = [call for call in hf_calls if call["videos"]]
+        assert len(image_calls) == 1
+        assert video_calls
+        assert "<|image_pad|>" in image_calls[0]["text"]
+        assert "<|video_pad|>" not in image_calls[0]["text"]
+        assert all("<|video_pad|>" in call["text"] for call in video_calls)
+    _assert_same_processed(kept, skipped)

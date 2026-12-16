@@ -50,6 +50,7 @@ from transformers.models.qwen3_vl.configuration_qwen3_vl import (
 from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
     smart_resize as video_smart_resize,
 )
+from transformers.processing_utils import ProcessorMixin
 from transformers.video_utils import VideoMetadata
 
 from vllm.compilation.decorators import (
@@ -1260,6 +1261,13 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
 
+    @staticmethod
+    def _hf_call_reads_text(hf_processor: ProcessorMixin) -> bool:
+        # `ProcessorMixin.__call__` tokenizes `text` after the image and video
+        # processors and does not read those ids back. vLLM already tokenized
+        # the prompt. An override may read `text` or the resulting `input_ids`.
+        return type(hf_processor).__call__ is not ProcessorMixin.__call__
+
     def _apply_hf_processor_main(
         self,
         mm_items: MultiModalDataItems,
@@ -1398,9 +1406,12 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 )
                 timestamps_per_video.append(timestamps)
 
+                video_inputs: dict[str, object] = dict(video_mm_data)
+                if self._hf_call_reads_text(hf_processor):
+                    video_inputs["text"] = self._get_hf_mm_text({"video": 1})
                 video_outputs = self.info.ctx.call_hf_processor(
                     hf_processor,
-                    dict(text=self._get_hf_mm_text({"video": 1}), **video_mm_data),
+                    video_inputs,
                     video_mm_kwargs,
                 )
 
@@ -1431,14 +1442,17 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             for key in self._get_per_video_lists(self._resolve_per_video_kwargs({})):
                 non_video_scoped_kwargs[key] = None
             non_video_mm_kwargs["videos_kwargs"] = non_video_scoped_kwargs
-        # Videos were processed above, so drop their placeholders from the text.
-        if videos and "text" in hf_data:
-            mm_counts = {**mm_items.get_all_counts(), "video": 0}
-            hf_data["text"] = self._get_hf_mm_text(mm_counts)
-
         if hf_data.keys() - {"text"}:
+            hf_processor = self.info.get_hf_processor(**non_video_mm_kwargs)
+            if self._hf_call_reads_text(hf_processor):
+                # Videos were processed above, so drop their placeholders.
+                if videos and "text" in hf_data:
+                    mm_counts = {**mm_items.get_all_counts(), "video": 0}
+                    hf_data["text"] = self._get_hf_mm_text(mm_counts)
+            else:
+                hf_data.pop("text", None)
             processed_data = self.info.ctx.call_hf_processor(
-                self.info.get_hf_processor(**non_video_mm_kwargs),
+                hf_processor,
                 hf_data,
                 non_video_mm_kwargs,
             )
